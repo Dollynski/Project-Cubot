@@ -8,6 +8,7 @@ from nicegui import ui
 from nicegui.storage import Storage
 from nicegui.testing import user_simulation
 
+from cubo import service as service_module
 from cubo.activity import ActivityLog
 from cubo.config import Config, Device, VoiceSettings
 from cubo.credentials import CredentialStore
@@ -204,6 +205,7 @@ async def test_home_can_turn_the_voice_back_on(world):
     async with user_simulation(main_file=MAIN_FILE) as user:
         await sign_in(user, world)
         await user.should_see("A voz está desligada.")
+        await user.should_see("Tentando religar a voz automaticamente")
         user.find("Ligar a voz").click()
 
         await user.should_see("aguardando")
@@ -634,3 +636,17 @@ async def test_a_certificate_that_does_not_exist_is_refused(world):
 
         assert await notified(user, "Arquivo não encontrado")
         assert not world.service.config.panel.https
+
+
+async def test_home_follows_recovery_without_a_new_activity_event(world, monkeypatch):
+    now = 0
+    monkeypatch.setattr(service_module, "monotonic", lambda: now)
+    world.voice_factory.fail_with = SetupError("Microfone ainda ausente")
+    world.service.restart_voice()
+    async with user_simulation(main_file=MAIN_FILE) as user:
+        await sign_in(user, world)
+        await user.should_see("intervalo de 5 s")
+        world.voice_factory.fail_with = None
+        now = 5
+        await user.should_see("aguardando", retries=30)
+        assert world.service.voice.running

@@ -22,7 +22,7 @@ def build(panel: Panel) -> None:
 
     @ui.refreshable
     def status() -> None:
-        for name, message in service.problems.items():
+        for name, message in service.problems.copy().items():
             path, label = PROBLEM_FIXES[name]
             problem_card(message, path, label)
         for warning in service.warnings:
@@ -35,13 +35,15 @@ def build(panel: Panel) -> None:
                 ui.label("Modo sem voz: o microfone não foi ligado (comando `cubo painel`).")
             elif voice is None or not voice.running:
                 ui.label("A voz está desligada.").classes("font-medium")
+                if delay := service.voice_retry_delay:
+                    ui.label(f"Tentando religar a voz automaticamente (intervalo de {delay} s).")
                 ui.button("Ligar a voz", on_click=restart_voice)
             else:
                 state = service.activity.state
                 ui.badge(state.value, color=STATE_COLORS[state.value]).classes("text-base p-2")
 
     async def restart_voice() -> None:
-        await run.io_bound(service.restart_voice)
+        await run.io_bound(service.restart_voice, only_if_down=True)
         status.refresh()
 
     @ui.refreshable
@@ -77,7 +79,17 @@ def build(panel: Panel) -> None:
     with section("Uso da IA"):
         usage()
 
+    def voice_status():
+        voice = service.voice
+        return (
+            voice.running if voice else False,
+            voice.error if voice else None,
+            service.problems.get("voz"),
+            service.voice_retry_delay,
+        )
+
     shown = {
+        "voice": voice_status(),
         "entries": len(service.activity.entries()),
         "timings": len(service.activity.timings()),
         "state": service.activity.state,
@@ -94,7 +106,9 @@ def build(panel: Panel) -> None:
         if len(service.activity.timings()) != shown["timings"]:
             shown["timings"] = len(service.activity.timings())
             latency.refresh()
-        if service.activity.state != shown["state"]:
+        current = voice_status()
+        if service.activity.state != shown["state"] or current != shown["voice"]:
+            shown["voice"] = current
             shown["state"] = service.activity.state
             status.refresh()
 

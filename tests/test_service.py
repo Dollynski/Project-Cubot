@@ -1,9 +1,10 @@
 import pytest
 
+from cubo import service as service_module
 from cubo.activity import ActivityLog
 from cubo.config import Config, Device, VoiceSettings, load_config
 from cubo.credentials import CredentialStore
-from cubo.errors import SetupError
+from cubo.errors import MissingVoiceModel, SetupError
 from cubo.service import AI_UNAVAILABLE_SPEECH, CuboService
 from cubo.usage import UsageTracker
 from cubo.voice.events import Heard
@@ -12,12 +13,14 @@ from tests.fakes import FakeRuntimeFactory, FakeVoiceFactory
 
 @pytest.fixture
 def parts():
-    return FakeRuntimeFactory(), FakeVoiceFactory()
+    factory = FakeVoiceFactory()
+    yield FakeRuntimeFactory(), factory
+    factory.service.stop()
 
 
 def make_service(tmp_path, parts, listener=None, voice=True):
     runtime_factory, voice_factory = parts
-    return CuboService(
+    service = CuboService(
         config=Config(),
         config_path=tmp_path / "config.toml",
         credentials=CredentialStore(tmp_path / "secrets.toml", environ={}),
@@ -28,6 +31,8 @@ def make_service(tmp_path, parts, listener=None, voice=True):
         on_event=listener,
         runtime_factory=runtime_factory,
     )
+    voice_factory.service = service
+    return service
 
 
 def with_speed(speed):
@@ -83,6 +88,7 @@ def test_without_a_voice_factory_only_the_ai_runs(tmp_path, parts):
     service.start()
 
     assert service.voice is None
+    assert service.voice_retry_delay is None
     assert service.problems == {}
 
 
@@ -170,6 +176,7 @@ def test_saving_retries_a_voice_that_was_down(tmp_path, parts):
     service.apply(with_speed(1.5))
 
     assert service.voice.started
+    assert service.voice_retry_delay is None
     assert "voz" not in service.problems
 
 
@@ -296,3 +303,85 @@ def test_devices_changes_rebuild_the_assistant_that_lists_them(tmp_path, parts):
     assert reloaded == ["IA e Home Assistant"]
     assert len(runtime_factory.runtimes) == 2
     assert service.voice.assistant == "assistente 2"
+
+
+def test_late_microphone_retries_with_backoff_and_keeps_the_ai(tmp_path, parts, monkeypatch):
+    _, factory = parts
+    factory.fail_with = SetupError("Microfone indisponível")
+    now = 0
+    monkeypatch.setattr(service_module, "monotonic", lambda: now)
+    service = make_service(tmp_path, parts)
+    service.start()
+    runtime = service.runtime
+    try:
+        for delay in [5, 15, 30, 60, 60]:
+            assert service.voice_retry_delay == delay
+            now += delay - 1
+            service._check_voice()
+            assert service.voice_retry_delay == delay
+            now += 1
+            service._check_voice()
+        factory.fail_with = None
+        now += 60
+        service._check_voice()
+        assert service.voice.running
+        assert service.voice_retry_delay is None
+        assert "voz" not in service.problems
+        assert service.runtime is runtime
+        service.restart_voice(only_if_down=True)
+        assert len(factory.sessions) == 1
+    finally:
+        service.stop()
+
+
+def test_dead_loop_recovers_and_manual_recovery_cancels_pending_retry(tmp_path, parts, monkeypatch):
+    now = 0
+    monkeypatch.setattr(service_module, "monotonic", lambda: now)
+    service = make_service(tmp_path, parts)
+    service.start()
+    try:
+        first = service.voice
+        first.running = False
+        first.error = "Microfone desconectado"
+        service._check_voice()
+        assert service.voice_retry_delay == 5
+        now += 5
+        service._check_voice()
+        assert first.stopped and service.voice.running
+        service.voice.running = False
+        service._check_voice()
+        service.restart_voice()
+        manual = service.voice
+        now += 60
+        service._check_voice()
+        assert service.voice is manual
+        assert not manual.stopped
+    finally:
+        service.stop()
+
+
+def test_stop_cancels_recovery_even_when_the_device_returns(tmp_path, parts):
+    _, factory = parts
+    factory.fail_with = SetupError("Dispositivo ausente")
+    service = make_service(tmp_path, parts)
+    service.start()
+    assert service.voice_retry_delay == 5
+    service.stop()
+    factory.fail_with = None
+    service._check_voice()
+    assert not factory.sessions
+    assert service.voice_retry_delay is None
+
+
+def test_missing_model_waits_for_user_action(tmp_path, parts):
+    _, factory = parts
+    factory.fail_with = MissingVoiceModel("Rode cubo preparar")
+    service = make_service(tmp_path, parts)
+    service.start()
+    assert service.problems["voz"] == "Rode cubo preparar"
+    assert service.voice_retry_delay is None
+    factory.fail_with = None
+    service._check_voice()
+    assert service.voice is None
+    service.restart_voice()
+    assert service.voice.running

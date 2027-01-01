@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from cubo.config import VoiceSettings
-from cubo.errors import SetupError
+from cubo.errors import MissingVoiceModel, SetupError
 from cubo.voice import builder, load_devices, models
 from cubo.voice.builder import (
     load_synthesizer,
@@ -32,7 +32,7 @@ def test_parse_device(value, expected):
 
 
 def test_missing_ready_wake_word_points_to_prepare(tmp_path):
-    with pytest.raises(SetupError, match="cubo preparar"):
+    with pytest.raises(MissingVoiceModel, match="cubo preparar"):
         load_wake_word(VoiceSettings(), tmp_path)
 
 

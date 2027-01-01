@@ -4,13 +4,14 @@ import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import Protocol
 
 from cubo.activity import ActivityLog
 from cubo.bootstrap import Runtime, build_runtime
 from cubo.config import Config, VoiceSettings, save_config
 from cubo.credentials import CredentialName, CredentialStore
-from cubo.errors import SetupError
+from cubo.errors import MissingVoiceModel, SetupError
 from cubo.usage import UsageTracker
 from cubo.voice.events import Event
 from cubo.voice.loop import Replier
@@ -22,6 +23,7 @@ LIMITS_PART = "limites de chamadas"
 ASSISTANT_PART = "IA e Home Assistant"
 LIMIT_FIELDS = {"max_calls_per_minute", "max_calls_per_day"}
 VOICE_PROBLEM = "voz"
+VOICE_RETRY_SECONDS = (5, 15, 30, 60)
 
 AI_UNAVAILABLE_SPEECH = (
     "A IA ainda não está configurada. Abra o painel do Cubô para escolher o provedor e a chave."
@@ -78,6 +80,15 @@ class CuboService:
         self._listener = on_event
         self._runtime_factory = runtime_factory
         self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._supervisor: threading.Thread | None = None
+        self._retry_index = 0
+        self._retry_at: float | None = None
+
+    @property
+    def voice_retry_delay(self) -> int | None:
+        """Intervalo da tentativa agendada, para o painel."""
+        return VOICE_RETRY_SECONDS[self._retry_index] if self._retry_at is not None else None
 
     @property
     def voice_enabled(self) -> bool:
@@ -90,21 +101,63 @@ class CuboService:
     @property
     def warnings(self) -> list[str]:
         runtime = self.runtime.warnings if self.runtime else []
-        voice = self.voice.warnings if self.voice else []
+        session = self.voice
+        voice = session.warnings if session else []
         return [*runtime, *voice]
 
     def start(self) -> None:
         with self._lock:
+            if self._supervisor is not None:
+                return
+            self._stop = threading.Event()
+            self._retry_index = 0
+            self.voice = None
             self._apply_limits(self.config)
             self._install_runtime(self._try_build_runtime(self.config))
             self._start_voice()
+            if self.voice_enabled:
+                self._supervisor = threading.Thread(
+                    target=self._supervise_voice,
+                    args=(self._stop,),
+                    name="cubo-supervisor",
+                    daemon=True,
+                )
+                self._supervisor.start()
 
     def stop(self) -> None:
         with self._lock:
+            self._stop.set()
+            supervisor, self._supervisor = self._supervisor, None
+            self._retry_at = None
             if self.voice is not None:
                 self.voice.stop()
             if self.runtime is not None:
                 self.runtime.close()
+        if supervisor is not None:
+            supervisor.join()
+
+    def _supervise_voice(self, stop: threading.Event) -> None:
+        while not stop.wait(1):
+            with self._lock:
+                if not stop.is_set():
+                    self._check_voice()
+
+    def _check_voice(self) -> None:
+        """Com o lock do serviço, revalida o estado depois de qualquer ação do painel."""
+        if self._stop.is_set():
+            return
+        if self.voice is not None and self.voice.running:
+            self._retry_index = 0
+            self._retry_at = None
+        elif self._retry_at is not None:
+            if monotonic() >= self._retry_at:
+                self._retry_index = min(self._retry_index + 1, len(VOICE_RETRY_SECONDS) - 1)
+                self._replace_voice()
+        elif self.voice is not None:
+            self._schedule_retry()
+
+    def _schedule_retry(self) -> None:
+        self._retry_at = monotonic() + VOICE_RETRY_SECONDS[self._retry_index]
 
     def apply(self, new: Config) -> list[str]:
         """Aplica e salva a configuração, recarregando só o que mudou. Retorna o que recarregou.
@@ -132,6 +185,7 @@ class CuboService:
             if runtime is not None:
                 self._install_runtime(runtime)
             if self.voice is None:
+                self._retry_index = 0
                 self._start_voice()
             return reloaded
 
@@ -160,12 +214,20 @@ class CuboService:
         with self._lock:
             self._install_runtime(self._try_build_runtime(self.config))
 
-    def restart_voice(self) -> None:
+    def restart_voice(self, *, only_if_down: bool = False) -> None:
         with self._lock:
-            if self.voice is not None:
-                self.voice.stop()
-                self.voice = None
-            self._start_voice()
+            if only_if_down and self.voice is not None and self.voice.running:
+                return
+            if self._stop.is_set():
+                return
+            self._retry_index = 0
+            self._replace_voice()
+
+    def _replace_voice(self) -> None:
+        if self.voice is not None:
+            self.voice.stop()
+            self.voice = None
+        self._start_voice()
 
     def _apply_limits(self, config: Config) -> None:
         self.usage.set_limits(
@@ -195,7 +257,8 @@ class CuboService:
         return self.runtime.assistant if self.runtime else AssistantUnavailable()
 
     def _start_voice(self) -> None:
-        if self._voice_factory is None:
+        self._retry_at = None
+        if self._voice_factory is None or self._stop.is_set():
             return
         try:
             session = self._voice_factory(
@@ -204,6 +267,8 @@ class CuboService:
             session.start()
         except SetupError as error:
             self.problems[VOICE_PROBLEM] = str(error)
+            if not isinstance(error, MissingVoiceModel):
+                self._schedule_retry()
             return
         self.voice = session
         self.problems.pop(VOICE_PROBLEM, None)

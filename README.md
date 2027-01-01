@@ -206,7 +206,7 @@ Para remover o serviço (mantém a configuração e os modelos; `--apagar-dados`
 | --- | --- |
 | Não ouve ou não fala | Rode `cubo audio` e escolha os dispositivos pelo nome em **Áudio**. Confira se a `libportaudio2` está instalada. |
 | "modelo não foi baixado" | Rode `cubo preparar`, ou confirme o download na página **Voz e fala**. |
-| Microfone USB que aparece tarde, depois de ligar a placa | A voz fica desligada e o painel avisa; clique em "Ligar a voz" na página **Início**. |
+| Microfone USB que aparece tarde, depois de ligar a placa | Com o painel ativo, o Cubô tenta religar a voz após 5, 15 e 30 segundos e depois a cada minuto. Isso também vale se o ciclo de voz cair. A página **Início** mostra o intervalo e permite antecipar a tentativa com "Ligar a voz". Se faltar um modelo, instale-o antes de religar. |
 | Esqueci a senha do painel | Rode `cubo senha --redefinir` no aparelho e abra o painel de novo. |
 | O painel não abre pelo celular | Libere a rede em **Segurança** (e reinicie) ou instale com `--rede`. Confira se a porta 8080 não está bloqueada. |
 | O serviço não sobe | Veja `systemctl --user status cubo` e `journalctl --user -u cubo -n 50`. Depois de 10 quedas em 5 minutos o systemd para de tentar: corrija o problema e rode `systemctl --user reset-failed cubo` e `systemctl --user restart cubo`. |
