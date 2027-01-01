@@ -6,7 +6,7 @@ from pathlib import Path
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from cubo.config import VoiceSettings
-from cubo.errors import SetupError
+from cubo.errors import MissingVoiceModel, SetupError
 from cubo.voice.models import (
     WAKE_WORD_SHA256,
     piper_voice_path,
@@ -37,9 +37,9 @@ def load_wake_word(settings: VoiceSettings, data_dir: Path) -> WakeWordDetector:
     ready_made = settings.wake_word in WAKE_WORD_SHA256
     if not path.exists():
         hint = " Rode `cubo preparar`." if ready_made else ""
-        raise SetupError(f"Modelo de wake word não encontrado em {path}.{hint}")
+        raise MissingVoiceModel(f"Modelo de wake word não encontrado em {path}.{hint}")
     if ready_made and not wake_word_intact(settings.wake_word, data_dir):
-        raise SetupError(
+        raise MissingVoiceModel(
             f"O modelo de wake word em {path} está corrompido ou incompleto. "
             "Rode `cubo preparar` para baixar de novo."
         )
@@ -60,7 +60,7 @@ def load_transcriber(settings: VoiceSettings, data_dir: Path) -> Transcriber:
             settings.whisper_model, settings.whisper_compute_type, whisper_dir(data_dir)
         )
     except LocalEntryNotFoundError as error:
-        raise SetupError(
+        raise MissingVoiceModel(
             f"O modelo de transcrição '{settings.whisper_model}' não foi baixado. "
             "Rode `cubo preparar`."
         ) from error
@@ -95,7 +95,7 @@ def load_synthesizer(settings: VoiceSettings, data_dir: Path, warnings: list[str
             "Rode `cubo preparar` para uma voz mais natural."
         )
         return EspeakSynthesizer(speed=settings.speech_speed)
-    raise SetupError(
+    raise MissingVoiceModel(
         f"A voz {settings.piper_voice} não foi baixada e o espeak-ng não está instalado. "
         "Rode `cubo preparar`."
     )
